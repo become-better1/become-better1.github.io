@@ -1,0 +1,51 @@
+"""Build a portable static blog from local Markdown and JSON metadata."""
+from pathlib import Path
+import json, html, re
+from datetime import datetime
+from xml.sax.saxutils import escape
+import markdown
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = 'https://become-better1.github.io'
+posts = []
+for meta in sorted((ROOT / 'content/posts').glob('*.json')):
+    p = json.loads(meta.read_text())
+    p['slug'] = meta.stem
+    p['body'] = meta.with_suffix('.md').read_text()
+    posts.append(p)
+posts.sort(key=lambda p: p['date'], reverse=True)
+esc = html.escape
+
+def layout(title, content, active='home', desc='何浩的技术博客，记录大数据基础设施、源码阅读与故障恢复实践。', path='/'):
+    links = [('home','/','首页'),('archive','/archive/','文章归档'),('projects','/projects/','项目'),('about','/about/','关于')]
+    nav = ''.join(f'<a href="{u}" {"aria-current=\"page\"" if k==active else ""}>{t}</a>' for k,u,t in links)
+    return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} · 何浩</title><meta name="description" content="{esc(desc)}"><link rel="canonical" href="{BASE}{path}"><meta property="og:title" content="{esc(title)}"><meta property="og:description" content="{esc(desc)}"><meta property="og:type" content="{'article' if path.startswith('/posts/') else 'website'}"><meta property="og:url" content="{BASE}{path}"><meta name="theme-color" content="#f7f6f2"><link rel="icon" href="/assets/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/assets/style.css"><link rel="alternate" type="application/rss+xml" title="何浩的技术博客" href="/feed.xml"></head><body><a class="skip" href="#main">跳到正文</a><header class="header"><a class="brand" href="/"><span class="monogram">H.</span><span>何浩 <small>技术博客</small></span></a><nav aria-label="主导航">{nav}</nav></header><main id="main">{content}</main><footer><span>© {datetime.now().year} 何浩 · 把问题追到源码里</span><span><a href="https://github.com/become-better1">GitHub ↗</a><a href="https://blog.csdn.net/xiaoshazheng">CSDN ↗</a><a href="/feed.xml">RSS</a></span></footer><script src="/assets/main.js" defer></script></body></html>'''
+
+def write(path, text):
+    dest = ROOT / path
+    dest.parent.mkdir(parents=True,exist_ok=True)
+    dest.write_text(text)
+
+def card(p):
+    tags=''.join(f'<span>{esc(t)}</span>' for t in p['tags'])
+    return f'''<article class="post-card" data-search="{esc(p['title']+' '+p['summary']+' '+' '.join(p['tags']))}"><div class="post-meta"><time datetime="{p['date']}">{p['date']}</time><span>{esc(p['category'])}</span></div><h3><a href="/posts/{p['slug']}/">{esc(p['title'])}<span class="arrow" aria-hidden="true">↗</span></a></h3><p>{esc(p['summary'])}</p><div class="tags">{tags}</div></article>'''
+
+cards=''.join(card(p) for p in posts)
+hero='''<section class="hero"><div class="eyebrow"><span class="dot"></span> 工程实践 / 源码阅读 / 技术笔记</div><h1>把问题追到<span>源码里。</span></h1><p class="hero-desc">我是何浩。这里记录大数据基础设施中的问题、取舍与验证，<br class="desktop">从状态机的一次转换，到故障恢复的完整链路。</p><div class="hero-actions"><a class="button" href="#articles">阅读技术文章 <span>↓</span></a><a class="text-link" href="https://github.com/become-better1">GitHub ↗</a></div><div class="hero-bottom"><span>HADOOP / YARN / HDFS / CEPH</span><span>记录过程，也记录边界。</span></div></section>'''
+write('index.html',layout('首页',hero+f'''<section id="articles" class="section"><div class="section-heading"><div><div class="eyebrow">FIELD NOTES</div><h2>最近的技术记录</h2></div><a class="text-link" href="/archive/">全部文章 ↗</a></div>{cards}</section><section class="callout"><span class="index">01 / 方法</span><h2>现象 → 原因 → 方案 → 验证</h2><p>从具体问题出发，说明设计选择，用测试检查结果，并明确尚未验证的条件。</p><a href="/projects/">查看项目实践 ↗</a></section>'''))
+write('archive/index.html',layout('文章归档',f'''<section class="page-intro"><div class="eyebrow">ARCHIVE</div><h1>文章归档<span class="count">{len(posts):02d}</span></h1><p>围绕具体问题展开，留下可追溯的分析过程。</p></section><section class="section"><label class="search-label" for="search">按标题、关键词或标签查找</label><input id="search" class="search" type="search" placeholder="搜索文章，例如 YARN、状态机…" autocomplete="off"><p id="search-status" class="search-status" role="status">共 {len(posts)} 篇文章</p>{cards}<p id="empty" hidden>没有找到匹配文章，换个关键词试试。</p></section>''','archive',path='/archive/'))
+write('projects/index.html',layout('项目实践','''<section class="page-intro"><div class="eyebrow">SELECTED WORK</div><h1>从理解，到实现。</h1><p>记录具体改动、设计选择和验证范围。</p></section><section class="section"><article class="project"><div class="post-meta"><span>01 / HADOOP YARN</span><span>本地补丁 · 故障注入验证</span></div><h2>终态持久化失败恢复</h2><p>为非 HA ResourceManager 增加人工恢复命令，记录失败的终态保存操作，在原 StateStore 队列中重试，成功后复用原状态机回调，保留正常完成、失败与 Kill 的语义。</p><dl><div><dt>实现范围</dt><dd>CLI / RPC / 权限校验 / StateStore / 状态机</dd></div><div><dt>验证边界</dt><dd>内存 StateStore 故障注入；真实 ZooKeeper 集群验证尚未完成</dd></div><div><dt>代码状态</dt><dd>本地补丁，尚未提交上游；公开补丁链接待补充</dd></div></dl><a class="text-link" href="/posts/yarn-retry-state-store/">阅读设计与实现 ↗</a></article><article class="project"><div class="post-meta"><span>02 / WEB EXPERIMENT</span><span>交互作品</span></div><h2>FlowerGame</h2><p>保留在站点中的交互小作品。</p><a class="text-link" href="/FlowerGame/">打开作品 ↗</a></article></section>''','projects',path='/projects/'))
+write('about/index.html',layout('关于','''<section class="page-intro"><div class="eyebrow">ABOUT</div><h1>你好，我是何浩。</h1><p>关注大数据基础设施、分布式系统与源码实践。</p></section><section class="section prose about"><h2>这里写什么</h2><p>这个博客用来整理 Hadoop、YARN、HDFS 和 Ceph 相关的技术记录：问题如何出现，调用链如何推进，方案为什么这样选择，以及验证覆盖了什么。</p><h2>如何阅读</h2><p>从文章归档查找具体主题，也可以从项目页了解一次改动的整体思路。涉及自定义补丁的文章会注明适用条件，不将原型验证描述为生产结论。</p><h2>找到我</h2><div class="contact-links"><a href="https://github.com/become-better1">GitHub · become-better1 ↗</a><a href="https://blog.csdn.net/xiaoshazheng">CSDN · become__better ↗</a></div></section>''','about',path='/about/'))
+for p in posts:
+    md=markdown.Markdown(extensions=['fenced_code','tables','toc','sane_lists'],extension_configs={'toc':{'permalink':False}})
+    body=md.convert('[TOC]\n\n'+p['body'])
+    head=f'''<div class="article-top"><a class="text-link" href="/archive/">← 文章归档</a><div class="post-meta"><time datetime="{p['date']}">{p['date']}</time><span>{esc(p['category'])}</span></div><h1>{esc(p['title'])}</h1><p class="article-summary">{esc(p['summary'])}</p><div class="tags">{''.join('<span>'+esc(t)+'</span>' for t in p['tags'])}</div></div>'''
+    end=f'''<aside class="article-end"><strong>继续交流</strong><p>本文同步发布于 <a href="https://blog.csdn.net/xiaoshazheng/article/details/171868603">CSDN</a>。内容按标注的版本和验证范围理解。</p><a href="/archive/">← 返回文章归档</a></aside>'''
+    write(f"posts/{p['slug']}/index.html",layout(p['title'],head+'<article class="prose">'+body+'</article>'+end,'archive',p['summary'],f"/posts/{p['slug']}/"))
+write('404.html',layout('页面未找到','<section class="page-intro"><div class="eyebrow">404</div><h1>这条路径还没有记录。</h1><p>页面可能已经移动，可以从首页重新出发。</p><a class="button" href="/">返回首页 →</a></section>'))
+items=''.join(f'<item><title>{escape(p["title"])}</title><link>{BASE}/posts/{p["slug"]}/</link><guid>{BASE}/posts/{p["slug"]}/</guid><description>{escape(p["summary"])}</description></item>' for p in posts)
+write('feed.xml',f'<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>何浩的技术博客</title><link>{BASE}/</link><description>大数据基础设施、源码阅读与故障恢复实践</description><language>zh-CN</language>{items}</channel></rss>')
+urls=['/','/archive/','/projects/','/about/']+[f'/posts/{p["slug"]}/' for p in posts]
+write('sitemap.xml','<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'+''.join(f'<url><loc>{BASE}{u}</loc></url>' for u in urls)+'</urlset>')
+write('robots.txt',f'User-agent: *\nAllow: /\nSitemap: {BASE}/sitemap.xml\n')
+print(f'Built {len(posts)} posts and 4 pages.')

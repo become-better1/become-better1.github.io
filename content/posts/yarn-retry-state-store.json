@@ -1,0 +1,12 @@
+{
+  "title": "YARN 终态持久化失败后如何恢复：retryStateStore 命令的设计与实现",
+  "date": "2026-12-04",
+  "category": "源码与故障恢复",
+  "tags": [
+    "Hadoop",
+    "YARN",
+    "状态机",
+    "ZooKeeper"
+  ],
+  "summary": "App 与 Attempt 卡在 FINAL_SAVING 之后，如何通过重试原持久化操作恢复状态推进，并保留完成、失败与 Kill 的原始语义。"
+}

@@ -1,0 +1,352 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>YARN 终态持久化失败后如何恢复：retryStateStore 命令的设计与实现 · 何浩</title><meta name="description" content="App 与 Attempt 卡在 FINAL_SAVING 之后，如何通过重试原持久化操作恢复状态推进，并保留完成、失败与 Kill 的原始语义。"><link rel="canonical" href="https://become-better1.github.io/posts/yarn-retry-state-store/"><meta property="og:title" content="YARN 终态持久化失败后如何恢复：retryStateStore 命令的设计与实现"><meta property="og:description" content="App 与 Attempt 卡在 FINAL_SAVING 之后，如何通过重试原持久化操作恢复状态推进，并保留完成、失败与 Kill 的原始语义。"><meta property="og:type" content="article"><meta property="og:url" content="https://become-better1.github.io/posts/yarn-retry-state-store/"><meta name="theme-color" content="#f7f6f2"><link rel="icon" href="/assets/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/assets/style.css"><link rel="alternate" type="application/rss+xml" title="何浩的技术博客" href="/feed.xml"></head><body><a class="skip" href="#main">跳到正文</a><header class="header"><a class="brand" href="/"><span class="monogram">H.</span><span>何浩 <small>技术博客</small></span></a><nav aria-label="主导航"><a href="/" >首页</a><a href="/archive/" aria-current="page">文章归档</a><a href="/projects/" >项目</a><a href="/about/" >关于</a></nav></header><main id="main"><div class="article-top"><a class="text-link" href="/archive/">← 文章归档</a><div class="post-meta"><time datetime="2026-12-04">2026-12-04</time><span>源码与故障恢复</span></div><h1>YARN 终态持久化失败后如何恢复：retryStateStore 命令的设计与实现</h1><p class="article-summary">App 与 Attempt 卡在 FINAL_SAVING 之后，如何通过重试原持久化操作恢复状态推进，并保留完成、失败与 Kill 的原始语义。</p><div class="tags"><span>Hadoop</span><span>YARN</span><span>状态机</span><span>ZooKeeper</span></div></div><article class="prose"><div class="toc">
+<ul>
+<li><a href="#1">1. 本次改动解决什么问题</a></li>
+<li><a href="#2-app-attempt">2. App 与 Attempt 是两层状态机</a><ul>
+<li><a href="#21-finished">2.1 正常注销：最终 FINISHED</a></li>
+<li><a href="#22-kill-killed">2.2 用户 Kill：最终 KILLED</a></li>
+<li><a href="#23-attempt-app">2.3 Attempt 失败：不一定导致 App 失败</a></li>
+</ul>
+</li>
+<li><a href="#3">3. 保存失败时，究竟卡在哪一层</a><ul>
+<li><a href="#flink-ha-rm-statestore">Flink HA 与 RM StateStore 的区别</a></li>
+</ul>
+</li>
+<li><a href="#4">4. 两类重试次数，不能混淆</a></li>
+<li><a href="#5">5. 为什么升级旧方案</a></li>
+<li><a href="#6">6. 命令与完整调用链</a></li>
+<li><a href="#7-statestore">7. StateStore 实现细节</a><ul>
+<li><a href="#71">7.1 缓存什么</a></li>
+<li><a href="#72">7.2 如何重试</a></li>
+<li><a href="#73">7.3 并发与重复调用</a></li>
+</ul>
+</li>
+<li><a href="#8">8. 验证结果</a></li>
+<li><a href="#9">9. 明确边界与后续验证</a></li>
+</ul>
+</div>
+<blockquote>
+<p>本文介绍自定义 YARN 补丁中的 retryStateStore 命令，并非原生 Hadoop 通用命令。客户端与 RM 都需要包含本次改动。当前验证以 MemoryRMStateStore 故障注入和回归测试为主，尚未完成真实 ZooKeeper 集群故障验证。</p>
+</blockquote>
+<p>本文源码基于 <strong>Hadoop 3.6.0-SNAPSHOT</strong>，基线提交为 <code>40433c51b48</code>。两次本地提交分别为 <code>8a8af1745ad</code>（CLI、RPC、权限与事件入口）和 <code>697ed7c94a1</code>（失败保存记录与恢复实现）。下文以第二次提交为准。补丁尚未提交上游，公开代码链接待补充。</p>
+<h2 id="1">1. 本次改动解决什么问题</h2>
+<p>在 <strong>RM 进程持续运行、非 HA、未开启 fail-fast</strong> 的条件下，StateStore 长时间不可用，终态保存操作重试耗尽后返回异常。由于没有发送保存成功事件，App 或 Attempt 可能留在 <code>FINAL_SAVING</code>，正常结束流程无法继续。</p>
+<p>此前讨论过的方案是：在异常中间状态处理 <code>KILL</code>，让状态回流到 <code>RUNNING</code>，然后复用正常 Kill 流程，最终统一清理为 <code>KILLED</code>。旧补丁本次未提供，具体事件重投递、字段覆盖等细节未核实。</p>
+<p>新方案：<strong>保留原始终止意图与待保存数据，人工触发失败保存操作重试，真正保存成功后继续原状态机。</strong> 不回退 <code>RUNNING</code>，不伪造保存成功事件，也不统一改成 <code>KILLED</code>。</p>
+<pre><code class="language-text">原始结束/失败/Kill 事件
+→ 进入 FINAL_SAVING，提交终态保存
+→ 保存明确失败：保留该操作
+→ 运维执行 retryStateStore
+→ 重试原保存数据
+→ 保存成功：发送原来的保存完成事件
+→ 原状态机执行原有后续转换
+</code></pre>
+<p>以上为根据源码重建的流程示意。</p>
+<h2 id="2-app-attempt">2. App 与 Attempt 是两层状态机</h2>
+<table>
+<thead>
+<tr>
+<th>对象</th>
+<th>类</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Application</td>
+<td>RMAppImpl</td>
+<td>一次应用提交的完整生命周期</td>
+</tr>
+<tr>
+<td>ApplicationAttempt</td>
+<td>RMAppAttemptImpl</td>
+<td>应用的一次 AM 运行尝试</td>
+</tr>
+</tbody>
+</table>
+<p>一个 App 可以启动多个 Attempt。Attempt <code>FAILED</code> 不意味着 App 必须 <code>FAILED</code>，App 仍可能允许下一次尝试。</p>
+<p>状态名纠正：本次源码中是 <code>FINAL_SAVING</code> 和 <code>FINISHING</code>，不存在讨论中曾写到的 <code>FINISHING-SAVING</code>。</p>
+<h3 id="21-finished">2.1 正常注销：最终 FINISHED</h3>
+<p>以下以普通、由 YARN 管理 AM 的应用为主，Unmanaged AM 有跳过 FINISHING 的特殊路径。</p>
+<pre><code class="language-text">Attempt：
+RUNNING
+  -- UNREGISTERED --&gt; FINAL_SAVING
+  -- ATTEMPT_UPDATE_SAVED --&gt; FINISHING
+  -- AM容器 CONTAINER_FINISHED 或 EXPIRE --&gt; FINISHED
+
+App：
+RUNNING
+  -- ATTEMPT_UNREGISTERED --&gt; FINAL_SAVING
+  -- APP_UPDATE_SAVED --&gt; FINISHING
+  -- ATTEMPT_FINISHED --&gt; FINISHED
+</code></pre>
+<p>AM 注销时，Attempt 提交自身保存，同时通知 App 开始保存；两层异步推进。不是等 Attempt 完整结束后，App 才保存。</p>
+<p><strong>内存下一步状态与持久化状态可能不同</strong>：正常结束时，内存下一步可能是 <code>FINISHING</code>，但写入 StateStore 的状态已经是 <code>FINISHED</code>。不能直接把 <code>targetedFinalState</code> 当作要写入的数据。</p>
+<p>保存期间先收到 AM 容器退出或 Attempt 完成事件，原实现会调整待执行的后续转换；保存成功后可能直接到 <code>FINISHED</code>。</p>
+<p><code>FINISHED</code> 是生命周期状态；业务成功与否还要看 <code>FinalApplicationStatus</code>。例如 AM 主动注销并上报 FAILED，可以表现为 App <code>FINISHED</code>、最终业务结果 <code>FAILED</code>。</p>
+<h3 id="22-kill-killed">2.2 用户 Kill：最终 KILLED</h3>
+<pre><code class="language-text">App：RUNNING -- KILL --&gt; KILLING
+                         │ 向当前Attempt发送KILL
+Attempt：RUNNING -- KILL --&gt; FINAL_SAVING
+        -- ATTEMPT_UPDATE_SAVED --&gt; KILLED
+                         │ 通知App：ATTEMPT_KILLED
+App：KILLING --&gt; FINAL_SAVING -- APP_UPDATE_SAVED --&gt; KILLED
+</code></pre>
+<p>App 有 <code>KILLING</code> 状态，Attempt 的这条正常 Kill 路线没有 <code>KILLING</code>。</p>
+<h3 id="23-attempt-app">2.3 Attempt 失败：不一定导致 App 失败</h3>
+<pre><code class="language-text">Attempt：RUNNING
+  -- FAIL / EXPIRE / AM容器异常退出 --&gt; FINAL_SAVING
+  -- ATTEMPT_UPDATE_SAVED --&gt; FAILED
+  → 通知App：ATTEMPT_FAILED
+
+App 收到 ATTEMPT_FAILED：
+  还允许重试 → ACCEPTED → 创建并启动新Attempt → RUNNING
+  不再重试   → FINAL_SAVING -- APP_UPDATE_SAVED --&gt; FAILED
+</code></pre>
+<p>普通任务容器退出，不应直接等同于 AM 容器异常导致 Attempt 失败。具体失败计数还受到失败原因、最大尝试次数和有效时间窗口等因素影响。</p>
+<h2 id="3">3. 保存失败时，究竟卡在哪一层</h2>
+<p>以下假设保存已重试耗尽，RM 没有退出或切换：</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>App 状态</th>
+<th>当前 Attempt 状态</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>AM 正常注销，两层保存都失败</td>
+<td>FINAL_SAVING</td>
+<td>FINAL_SAVING</td>
+</tr>
+<tr>
+<td>正常结束，App 保存失败，Attempt 已保存</td>
+<td>FINAL_SAVING</td>
+<td>FINISHING，之后可能 FINISHED</td>
+</tr>
+<tr>
+<td>正常结束，App 已保存，Attempt 保存失败</td>
+<td>FINISHING</td>
+<td>FINAL_SAVING</td>
+</tr>
+<tr>
+<td>用户 Kill，Attempt 保存失败</td>
+<td>KILLING</td>
+<td>FINAL_SAVING</td>
+</tr>
+<tr>
+<td>用户 Kill，Attempt 已保存，App 保存失败</td>
+<td>FINAL_SAVING</td>
+<td>KILLED</td>
+</tr>
+<tr>
+<td>Attempt 运行失败，但失败状态未保存成功</td>
+<td>RUNNING</td>
+<td>FINAL_SAVING</td>
+</tr>
+<tr>
+<td>Attempt 已 FAILED，不再重试，但 App 保存失败</td>
+<td>FINAL_SAVING</td>
+<td>FAILED</td>
+</tr>
+</tbody>
+</table>
+<p>仅 ZK 异常但还没触发相关状态保存时，两层也可能暂时保持 RUNNING。</p>
+<h3 id="flink-ha-rm-statestore">Flink HA 与 RM StateStore 的区别</h3>
+<ul>
+<li>只有 Flink HA 的 ZK 受影响、RM StateStore 正常：如果最终导致 AM 异常退出，YARN 可以保存 Attempt FAILED，再判断重试还是应用失败。</li>
+<li>两者同时受故障影响：Attempt 的 FAILED 也保存不了，典型组合是 App RUNNING、Attempt FINAL_SAVING。此时还没有向 App 发出 ATTEMPT_FAILED，尚未进入 App 重试次数判断。</li>
+<li>Flink AM 主动注销并上报业务失败，则走注销路径，不能机械地套用 AM 崩溃路线。</li>
+</ul>
+<h2 id="4">4. 两类重试次数，不能混淆</h2>
+<table>
+<thead>
+<tr>
+<th>机制</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ZK 操作重试次数</td>
+<td>一笔持久化操作遇到连接等问题时重试多少次</td>
+</tr>
+<tr>
+<td>App 最大 Attempt 次数</td>
+<td>AM 运行失败后，应用还能启动多少次尝试</td>
+</tr>
+</tbody>
+</table>
+<p>本地源码中的旧参数及通用参数映射：</p>
+<table>
+<thead>
+<tr>
+<th>旧参数</th>
+<th>映射后的通用参数</th>
+<th>默认值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>yarn.resourcemanager.zk-num-retries</td>
+<td>hadoop.zk.num-retries</td>
+<td>1000</td>
+</tr>
+<tr>
+<td>yarn.resourcemanager.zk-retry-interval-ms</td>
+<td>hadoop.zk.retry-interval-ms</td>
+<td>1000 毫秒</td>
+</tr>
+</tbody>
+</table>
+<p><code>ZKCuratorManager</code> 使用 <code>RetryNTimes(numRetries, zkRetryInterval)</code>。这是 ZK 操作重试策略，不只是建立连接的重试。</p>
+<p><code>yarn.resourcemanager.zk-timeout-ms</code> 是另一项配置，在相关实现中用于 session timeout；不能与重试间隔混用，也不能仅凭 session 已过期就断定没有旧回调。次数乘间隔也不是故障返回时间的精确上限。</p>
+<h2 id="5">5. 为什么升级旧方案</h2>
+<table>
+<thead>
+<tr>
+<th>旧方案需要处理的问题</th>
+<th>新方案的处理方式</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>回到 RUNNING 后还需要新的 KILL 事件</td>
+<td>不回流；重新提交原保存操作</td>
+</tr>
+<tr>
+<td>App 的 Attempt 已 FAILED，忽略后续 KILL</td>
+<td>继续 App 原来的失败保存，不依赖已终止 Attempt 再发 Killed</td>
+</tr>
+<tr>
+<td>正常完成、失败都被改成 KILLED</td>
+<td>保留原数据及原始状态机转换</td>
+</tr>
+<tr>
+<td>判断 ZK 可连接后仍可能立刻断开</td>
+<td>不把连接检查当成功证明，以真实保存结果为准</td>
+</tr>
+<tr>
+<td>旧操作仍在重试时重复发起保存</td>
+<td>只记录已明确返回失败的操作，重试在同一 Store 队列中串行执行</td>
+</tr>
+<tr>
+<td>重复命令重复执行收尾逻辑</td>
+<td>保存成功后移除失败记录；后续命令找不到该失败操作，不重放</td>
+</tr>
+</tbody>
+</table>
+<p>新方案继续使用 App／Attempt 已保存的 <code>transitionTodo</code>、<code>targetedFinalState</code>、<code>eventCausingFinalSaving</code> 等原有上下文。不是直接设置终态，也不是重新猜测应该走哪条分支。</p>
+<h2 id="6">6. 命令与完整调用链</h2>
+<pre><code class="language-bash">yarn application -retryStateStore application_xxx
+</code></pre>
+<pre><code class="language-text">ApplicationCLI
+→ YarnClientImpl.retryApplicationStateStore
+→ ApplicationClientProtocol / protobuf RPC
+→ ClientRMService：校验 ApplicationId 和 MODIFY_APP 权限
+→ RMAppEvent(RETRY_STATE_STORE)
+→ RMAppImpl.RetryStateStoreTransition
+→ RMStateStore.retryFailedApplicationUpdates(appId)
+→ 入队 RMStateStoreRetryAppEvent(RETRY_APP_UPDATES)
+→ RetryAppUpdatesTransition
+→ 重试该App失败的Attempt终态保存，再重试失败的App终态保存
+→ 成功后发送 ATTEMPT_UPDATE_SAVED / APP_UPDATE_SAVED
+→ 原状态机继续推进
+</code></pre>
+<p>命令返回只表示<strong>异步请求已提交</strong>，不表示 ZK 已恢复或应用已经结束。应结合状态查询及 RM 日志观察结果。客户端与 RM 都需要运行包含本次改动的版本；Router 转发未实现。</p>
+<h2 id="7-statestore">7. StateStore 实现细节</h2>
+<h3 id="71">7.1 缓存什么</h3>
+<p>RMStateStore 增加两个仅存内存的 Map：</p>
+<pre><code class="language-java">Map&lt;ApplicationId, RMStateUpdateAppEvent&gt; failedAppUpdates;
+Map&lt;ApplicationAttemptId, RMStateUpdateAppAttemptEvent&gt; failedAttemptUpdates;
+</code></pre>
+<ul>
+<li>App：只保留终态 FINISHED／FAILED／KILLED、需要通知 App、且没有同步结果 Future 的失败更新。</li>
+<li>Attempt：只保留终态 FINISHED／FAILED／KILLED 的失败更新。</li>
+<li>不覆盖新建 App／Attempt 保存、普通元数据更新、令牌、删除等所有 StateStore 操作的恢复。</li>
+<li>在已有异常处理路径记录失败，原来的故障通知行为保留。</li>
+</ul>
+<p>缓存的是原保存事件及其数据，不重新用当前状态构造终态。因此可以保留诊断信息、最终业务结果等字段，也避免混淆内存 FINISHING 与落盘 FINISHED。</p>
+<h3 id="72">7.2 如何重试</h3>
+<p>重试事件进入原 StateStore 队列，使用已有写锁和状态机执行，复用 <code>UpdateAppAttemptTransition</code> 和 <code>UpdateAppTransition</code>。</p>
+<pre><code class="language-text">遍历快照：找出属于指定App的失败Attempt更新
+→ 重试Attempt更新
+→ 再查找并重试该App的失败更新
+</code></pre>
+<p>成功时删除对应失败记录并发送正常成功回调；再次失败时保留记录，仍不发送成功回调，之后可再次执行命令。成功删除 App／Attempt 时也清理对应失败记录。</p>
+<p>这里的“先 Attempt 后 App”指已记录的失败操作；Attempt 回调可能异步触发新的 App 保存。如果这笔新保存又失败，可再次执行命令。不是承诺一次命令会等到所有后续流程结束。</p>
+<h3 id="73">7.3 并发与重复调用</h3>
+<ul>
+<li>原保存仍在执行时，没有对应失败记录，不复制一份在途保存。</li>
+<li>重试请求与保存操作走同一 Store 队列；执行时重新查看失败记录。</li>
+<li>保存成功后移除记录，排在后面的重复命令不会重放已成功操作。</li>
+<li>数据已经写入但响应丢失时，允许再次执行原更新，等真正成功返回后再发回调；已用 MemoryRMStateStore 故障注入覆盖此场景，真实 ZK 仍需验证。</li>
+</ul>
+<h2 id="8">8. 验证结果</h2>
+<p>2026-12-03 的隔离构建记录中，下列测试全部通过，总计 <strong>66 项</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>测试类</th>
+<th>数量</th>
+<th>验证重点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>TestApplicationStateStoreRecovery</td>
+<td>8</td>
+<td>实际 App／Attempt 状态推进与保存失败注入</td>
+</tr>
+<tr>
+<td>TestRetryApplicationStateStore</td>
+<td>3</td>
+<td>权限、事件投递、PB 数据转换及状态拓扑</td>
+</tr>
+<tr>
+<td>TestYarnCLI 的两个指定测试</td>
+<td>2</td>
+<td>命令解析、帮助文本与缺失参数</td>
+</tr>
+<tr>
+<td>TestRMAppTransitions</td>
+<td>52</td>
+<td>现有 App 状态机回归</td>
+</tr>
+<tr>
+<td>TestMemoryRMStateStore</td>
+<td>1</td>
+<td>现有内存 StateStore 回归</td>
+</tr>
+</tbody>
+</table>
+<p>8 项恢复测试分别覆盖：</p>
+<ol>
+<li>Kill：Attempt 保存失败，恢复后 App 保存又失败，最终到 KILLED；重复命令不增加成功保存次数。</li>
+<li>Attempt 失败且次数耗尽：两层恢复后 App FAILED。</li>
+<li>Attempt 失败但仍能重试：App ACCEPTED 并创建第二次 Attempt。</li>
+<li>正常完成：两层保存失败，含写入成功后响应丢失，恢复后 FINISHED。</li>
+<li>健康 RUNNING 应用收到命令：没有失败操作，不改状态、不增加写入。</li>
+<li>保存仍在执行时多次发命令：不重放已经成功的在途保存。</li>
+<li>fail-fast、HA、FENCED 条件：不执行手动重试；测试中的配置切换用于验证守卫，并非完整 HA 集群验证。</li>
+<li>业务 FAILED 的主动注销，且容器提前退出：App 生命周期 FINISHED，FinalApplicationStatus 仍是 FAILED，诊断信息保留。</li>
+</ol>
+<p>“66 项通过”为 2026-12-03 本地验证记录所记载的当次结果，本文不提供完整测试日志，也不代表真实 ZooKeeper 集群验证。</p>
+<h2 id="9">9. 明确边界与后续验证</h2>
+<p>当前支持：</p>
+<ul>
+<li>RM 持续运行，尚未重启。</li>
+<li>非 HA，关闭 fail-fast，StateStore 未进入 FENCED。</li>
+<li>本次实现已记录的终态更新失败。</li>
+<li>人工触发，不自动周期重试。</li>
+</ul>
+<p>尚未覆盖或不在本次范围：</p>
+<ul>
+<li>RM 重启后恢复内存失败记录；当前实现不覆盖。</li>
+<li>HA 切换、接管或绕过 fencing。</li>
+<li>新建 App／Attempt 等其他保存操作的恢复。</li>
+<li>Router／Federation 对新命令的转发。</li>
+<li>真实 ZooKeeper 集群故障、长时间断连、session 变化和实际 ZK 写入幂等场景验证。</li>
+<li>生产部署、压测与线上效果指标。</li>
+</ul>
+<p>建议后续真实环境按“正常完成、用户Kill、AM异常失败”分别断开 ZK，等待操作真正失败，恢复 ZK 后执行命令，核对日志、App／Attempt 状态、ZK 中记录和资源清理情况。</p></article><aside class="article-end"><strong>继续交流</strong><p>本文同步发布于 <a href="https://blog.csdn.net/xiaoshazheng/article/details/171868603">CSDN</a>。内容按标注的版本和验证范围理解。</p><a href="/archive/">← 返回文章归档</a></aside></main><footer><span>© 2026 何浩 · 把问题追到源码里</span><span><a href="https://github.com/become-better1">GitHub ↗</a><a href="https://blog.csdn.net/xiaoshazheng">CSDN ↗</a><a href="/feed.xml">RSS</a></span></footer><script src="/assets/main.js" defer></script></body></html>
