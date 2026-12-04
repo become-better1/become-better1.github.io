@@ -1,0 +1,119 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HDFS 全量块汇报：处理链、Storage 拆分与 Lease 限流 · Hao的技术笔记</title><meta name="description" content="以 Hadoop 2.8.0 为基线，梳理全量块汇报处理路径，区分单次报告拆分与汇报节奏控制，并校正返回命令的语义。"><link rel="canonical" href="https://become-better1.github.io/posts/hdfs-full-block-report/"><meta property="og:title" content="HDFS 全量块汇报：处理链、Storage 拆分与 Lease 限流"><meta property="og:description" content="以 Hadoop 2.8.0 为基线，梳理全量块汇报处理路径，区分单次报告拆分与汇报节奏控制，并校正返回命令的语义。"><meta property="og:type" content="article"><meta property="og:url" content="https://become-better1.github.io/posts/hdfs-full-block-report/"><meta name="theme-color" content="#f7f6f2"><link rel="icon" href="/assets/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/assets/style.css"><link rel="alternate" type="application/rss+xml" title="Hao的技术笔记" href="/feed.xml"></head><body><a class="skip" href="#main">跳到正文</a><header class="header"><a class="brand" href="/"><span class="monogram">H.</span><span>Hao的技术笔记</span></a><nav aria-label="主导航"><a href="/" >首页</a><a href="/archive/" aria-current="page">文章归档</a><a href="/projects/" >项目</a><a href="/about/" >关于</a></nav></header><main id="main"><div class="article-top"><a class="text-link" href="/archive/">← 文章归档</a><div class="post-meta"><time datetime="2021-10-20">2021-10-20</time><span>HDFS 源码分析</span><span>校订于 2026-12-04</span></div><h1>HDFS 全量块汇报：处理链、Storage 拆分与 Lease 限流</h1><p class="article-summary">以 Hadoop 2.8.0 为基线，梳理全量块汇报处理路径，区分单次报告拆分与汇报节奏控制，并校正返回命令的语义。</p><div class="tags"><span>HDFS</span><span>块汇报</span><span>性能优化</span></div></div><article class="prose"><div class="toc">
+<ul>
+<li><a href="#1">1. 为什么关注全量块汇报</a></li>
+<li><a href="#2-datanode-namenode">2. 从 DataNode 到 NameNode 的处理链</a></li>
+<li><a href="#3-processreport">3. processReport 在比较什么</a></li>
+<li><a href="#4-storage">4. 优化一：按 Storage 拆分报告</a></li>
+<li><a href="#5">5. 优化二：通过心跳申请汇报资格</a></li>
+<li><a href="#6">6. 修正一个容易误读的返回命令</a></li>
+<li><a href="#7">7. 排查时留下哪些证据</a></li>
+<li><a href="#_1">参考源码</a></li>
+</ul>
+</div>
+<blockquote>
+<p>本文由 2021-10-20 的 CSDN 笔记整理，2026-12-04 校订。为避免将不同年代的锁和队列实现混在一起，下文明确以 Apache Hadoop <code>rel/release-2.8.0</code> 为源码阅读基线；不将这些内部实现直接推广到当前所有版本。文中讨论的是已有社区机制，不是作者新增的补丁。</p>
+</blockquote>
+<h2 id="1">1. 为什么关注全量块汇报</h2>
+<p>DataNode 需要让 NameNode 知道自己保存了哪些块副本。全量块汇报（Full Block Report，FBR）提供一个存储上的块清单；增量块汇报则反映收到、删除等块变化。心跳还承担节点状态、容量和命令交互等职责。</p>
+<p>大规模集群中，多个 DataNode 集中发送较大的 FBR，可能给 NameNode 的 RPC、块元数据处理与锁竞争带来压力。如果观察到增量汇报处理延迟或文件关闭变慢，FBR 是值得检查的一条线索，但不能只凭现象就断定根因。</p>
+<p>优化需要分别回答两个问题：一笔报告是否过大，以及同时进来的报告是否过多。</p>
+<h2 id="2-datanode-namenode">2. 从 DataNode 到 NameNode 的处理链</h2>
+<pre><code class="language-text">DataNode
+  BPServiceActor.offerService
+    ├─ 通过心跳申请全量汇报 lease
+    └─ blockReport：生成存储报告并发起 RPC
+           ↓
+NameNodeRpcServer.blockReport
+  遍历 StorageBlockReport
+    → BlockManager.runBlockOp
+    → BlockManager.processReport
+           ↓
+NameNode 更新块与存储节点的关系
+           ↓
+可选的 DatanodeCommand 返回客户端处理
+</code></pre>
+<p>DataNode 的 <code>BPServiceActor</code> 面向一个具体的 NameNode 地址。它不只是发送心跳，也参与块汇报与返回命令的处理。关于这层线程关系，可以先看 <a href="/posts/hdfs-datanode-startup/">DataNode 启动分析</a>。</p>
+<p>在 2.8.0 的 NameNode 端，<code>runBlockOp</code> 把操作包装成 FutureTask 入队，并等待执行结果。<code>BlockReportProcessingThread</code> 从队列取任务，在 NameNode 写锁下批量执行；该基线还设置了批次锁持有时间的检查。因而 RPC 已收到、任务已入队和元数据已处理完成是三个不同的观察点。旧笔记省略了锁持有时间检查，迁移版不再照搬那段不完整代码，也不将这一锁模型推广到所有版本。</p>
+<h2 id="3-processreport">3. processReport 在比较什么</h2>
+<p>普通周期性报告会将上报清单与 NameNode 内存记录进行比较，形成待处理集合。理解集合用途比逐行复述循环更有帮助：</p>
+<table>
+<thead>
+<tr>
+<th>集合</th>
+<th>要解决的问题</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>toAdd</code></td>
+<td>需要补入 NameNode 块位置记录的副本</td>
+</tr>
+<tr>
+<td><code>toRemove</code></td>
+<td>内存中有关联、但本次清单未报告的副本</td>
+</tr>
+<tr>
+<td><code>toInvalidate</code></td>
+<td>需要安排失效处理的上报副本</td>
+</tr>
+<tr>
+<td><code>toCorrupt</code></td>
+<td>元信息检查发现异常、需要标记损坏的副本</td>
+</tr>
+<tr>
+<td><code>toUC</code></td>
+<td>需要按正在构建状态处理的副本</td>
+</tr>
+</tbody>
+</table>
+<p>具体归类还受块状态、generation stamp 等判断影响。不能仅以“时间戳和长度相同”概括所有 <code>toAdd</code> 分支。首次报告与正常周期性报告也应分别阅读。</p>
+<h2 id="4-storage">4. 优化一：按 Storage 拆分报告</h2>
+<p><a href="https://issues.apache.org/jira/browse/HDFS-5153">HDFS-5153</a> 的方向是按存储拆分 FBR。在本文基线的 <code>BPServiceActor.blockReport</code> 中：</p>
+<pre><code class="language-text">totalBlockCount &lt; blockReportSplitThreshold
+  → 所有 StorageBlockReport 使用一次 RPC
+否则
+  → 每个 StorageBlockReport 单独发送一次 RPC
+</code></pre>
+<p><code>BlockReportContext</code> 携带同一次逻辑汇报的上下文，例如总 RPC 数、当前 RPC 序号、report ID 和 lease ID，使接收方能够理解拆分报告。</p>
+<p>这里拆的是存储报告，并不意味着每个 Storage 内任意数量的块都会继续切成固定大小的块批次。单个存储本身很大时，也不能仅凭“已启用拆分”判断单次处理压力已经消失。</p>
+<h2 id="5">5. 优化二：通过心跳申请汇报资格</h2>
+<p><a href="https://issues.apache.org/jira/browse/HDFS-7923">HDFS-7923</a> 通过心跳申请全量汇报许可，修复版本列有 2.8.0 和 3.0.0-alpha1。</p>
+<p>普通路径中，DataNode 到了汇报时机且没有 lease 时，通过心跳请求资格；NameNode 返回非零 lease ID 后，DataNode 再沿相应路径发送 FBR。未获许可时，普通周期性汇报继续等待。强制汇报等特殊分支需要单独看，不能表述为任何 FBR 都必须先取得同样的许可。</p>
+<p>这与按 Storage 拆分处于不同层次：</p>
+<table>
+<thead>
+<tr>
+<th>机制</th>
+<th>主要控制对象</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>按 Storage 拆分</td>
+<td>单次 RPC 携带的报告规模</td>
+</tr>
+<tr>
+<td>FBR lease</td>
+<td>普通汇报请求进入系统的节奏</td>
+</tr>
+</tbody>
+</table>
+<p>二者都不会减少最终需要核对的块总量，也不保证某种固定比例的性能提升。</p>
+<h2 id="6">6. 修正一个容易误读的返回命令</h2>
+<p>旧笔记将全量汇报的 action 直接写成 <code>DNA_FINALIZE</code>，这一表述不准确。</p>
+<p>2.8.0 的 <code>NameNodeRpcServer.blockReport</code> 只在升级已 finalized、当前没有 rolling upgrade、NameNode 不是 Standby 且存储新鲜度等条件满足时返回 <code>FinalizeCommand</code>；条件不满足时也可以返回 <code>null</code>。</p>
+<p>因此，<code>FinalizeCommand</code> 是特定条件下的返回命令，不是“FBR 成功”的统一确认值，更不能解释成每次报告都会执行升级清理。</p>
+<h2 id="7">7. 排查时留下哪些证据</h2>
+<ul>
+<li>DataNode 侧：报告块数、存储数、RPC 次数、生成耗时和 RPC／NameNode 处理耗时。</li>
+<li>NameNode 侧：对应时间段的 RPC 延迟、块操作队列和锁等待情况。</li>
+<li>时间线：是否与大量节点启动、集中首次汇报或周期性报告重叠。</li>
+<li>版本与配置：实际发布分支、拆分阈值和 lease 相关配置。</li>
+</ul>
+<p>先核对报告是否集中、单笔规模是否异常，再讨论调整。本文是源码整理，没有新增压测，也不将社区优化描述为个人线上收益。</p>
+<h2 id="_1">参考源码</h2>
+<ul>
+<li><a href="https://github.com/apache/hadoop/blob/rel/release-2.8.0/hadoop-hdfs-project/hadoop-hdfs/src/main/java/org/apache/hadoop/hdfs/server/datanode/BPServiceActor.java">BPServiceActor.java，2.8.0</a></li>
+<li><a href="https://github.com/apache/hadoop/blob/rel/release-2.8.0/hadoop-hdfs-project/hadoop-hdfs/src/main/java/org/apache/hadoop/hdfs/server/namenode/NameNodeRpcServer.java">NameNodeRpcServer.java，2.8.0</a></li>
+<li><a href="https://github.com/apache/hadoop/blob/rel/release-2.8.0/hadoop-hdfs-project/hadoop-hdfs/src/main/java/org/apache/hadoop/hdfs/server/blockmanagement/BlockManager.java">BlockManager.java，2.8.0</a></li>
+</ul></article><aside class="article-end"><strong>来源与版本</strong><p><a href="https://blog.csdn.net/xiaoshazheng/article/details/120873397">CSDN 原文</a></p><p>本文为迁移校订版，保留原始发表日期；文字整理与技术核对由 AI 辅助完成。 内容按文中标注的版本和验证范围理解。</p><a href="/archive/">← 返回文章归档</a></aside></main><footer><span>© 2026 Hao的技术笔记 · 把问题追到源码里</span><span><a href="https://github.com/become-better1">GitHub ↗</a><a href="https://blog.csdn.net/xiaoshazheng">CSDN ↗</a><a href="/feed.xml">RSS</a></span></footer><script src="/assets/main.js" defer></script></body></html>

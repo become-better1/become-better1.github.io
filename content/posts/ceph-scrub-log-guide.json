@@ -1,0 +1,15 @@
+{
+  "title": "一次正常 Ceph Scrub 的日志定位：五个阶段与关键证据",
+  "date": "2025-10-15",
+  "updated": "2026-12-04",
+  "category": "Ceph 日志与排障",
+  "tags": [
+    "Ceph",
+    "Scrub",
+    "日志分析"
+  ],
+  "summary": "以 PG 8.19 的浅度 Scrub 样例建立日志索引，区分预约成功、校验结果到齐和整轮完成，并保留版本未知的边界。",
+  "source_url": "https://blog.csdn.net/xiaoshazheng/article/details/153332719",
+  "source_label": "CSDN 原文",
+  "edition": "迁移校订版"
+}

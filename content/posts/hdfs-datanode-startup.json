@@ -1,0 +1,15 @@
+{
+  "title": "DataNode 启动分析：从入口到握手、注册与后台线程",
+  "date": "2021-11-12",
+  "updated": "2026-12-04",
+  "category": "HDFS 源码分析",
+  "tags": [
+    "HDFS",
+    "DataNode",
+    "线程模型"
+  ],
+  "summary": "用启动调用链和三层服务关系解释 DataNode 的初始化与运行，区分对象构建、服务启动和向 NameNode 注册。",
+  "source_url": "https://blog.csdn.net/xiaoshazheng/article/details/121281482",
+  "source_label": "CSDN 原文",
+  "edition": "迁移校订版"
+}

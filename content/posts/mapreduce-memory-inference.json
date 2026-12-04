@@ -1,0 +1,15 @@
+{
+  "title": "MapReduce 内存参数自动推断：Container 与 JVM 堆如何配合",
+  "date": "2024-03-05",
+  "updated": "2026-12-04",
+  "category": "Hadoop 配置与源码",
+  "tags": [
+    "MapReduce",
+    "YARN",
+    "JVM"
+  ],
+  "summary": "从两种内存的区别出发，核对自动推断分支、比例参数和四组计算示例，说明历史实现与当前源码的差异。",
+  "source_url": "https://blog.csdn.net/xiaoshazheng/article/details/136485899",
+  "source_label": "CSDN 原文",
+  "edition": "迁移校订版"
+}

@@ -8,5 +8,7 @@
     "状态机",
     "ZooKeeper"
   ],
-  "summary": "App 与 Attempt 卡在 FINAL_SAVING 之后，如何通过重试原持久化操作恢复状态推进，并保留完成、失败与 Kill 的原始语义。"
+  "summary": "App 与 Attempt 卡在 FINAL_SAVING 之后，如何通过重试原持久化操作恢复状态推进，并保留完成、失败与 Kill 的原始语义。",
+  "source_url": "https://blog.csdn.net/xiaoshazheng/article/details/171868603",
+  "source_label": "CSDN 同步文章"
 }

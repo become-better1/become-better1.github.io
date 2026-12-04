@@ -1,0 +1,115 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MapReduce 内存参数自动推断：Container 与 JVM 堆如何配合 · Hao的技术笔记</title><meta name="description" content="从两种内存的区别出发，核对自动推断分支、比例参数和四组计算示例，说明历史实现与当前源码的差异。"><link rel="canonical" href="https://become-better1.github.io/posts/mapreduce-memory-inference/"><meta property="og:title" content="MapReduce 内存参数自动推断：Container 与 JVM 堆如何配合"><meta property="og:description" content="从两种内存的区别出发，核对自动推断分支、比例参数和四组计算示例，说明历史实现与当前源码的差异。"><meta property="og:type" content="article"><meta property="og:url" content="https://become-better1.github.io/posts/mapreduce-memory-inference/"><meta name="theme-color" content="#f7f6f2"><link rel="icon" href="/assets/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/assets/style.css"><link rel="alternate" type="application/rss+xml" title="Hao的技术笔记" href="/feed.xml"></head><body><a class="skip" href="#main">跳到正文</a><header class="header"><a class="brand" href="/"><span class="monogram">H.</span><span>Hao的技术笔记</span></a><nav aria-label="主导航"><a href="/" >首页</a><a href="/archive/" aria-current="page">文章归档</a><a href="/projects/" >项目</a><a href="/about/" >关于</a></nav></header><main id="main"><div class="article-top"><a class="text-link" href="/archive/">← 文章归档</a><div class="post-meta"><time datetime="2024-03-05">2024-03-05</time><span>Hadoop 配置与源码</span><span>校订于 2026-12-04</span></div><h1>MapReduce 内存参数自动推断：Container 与 JVM 堆如何配合</h1><p class="article-summary">从两种内存的区别出发，核对自动推断分支、比例参数和四组计算示例，说明历史实现与当前源码的差异。</p><div class="tags"><span>MapReduce</span><span>YARN</span><span>JVM</span></div></div><article class="prose"><div class="toc">
+<ul>
+<li><a href="#1">1. 两个参数为什么需要一起看</a></li>
+<li><a href="#2">2. 自动推断解决什么问题</a></li>
+<li><a href="#3">3. 从源码看分支条件</a></li>
+<li><a href="#4">4. 四组计算示例</a></li>
+<li><a href="#5">5. 实际排查顺序</a></li>
+<li><a href="#_1">参考源码</a></li>
+</ul>
+</div>
+<blockquote>
+<p>本文由 2024-03-05 的 CSDN 笔记重新整理，2026-12-04 校订。讨论 MapReduce Task 的 Container 内存和 JVM 堆，不覆盖 ApplicationMaster 的内存推断。源码核对基线为 Hadoop <code>40433c51b48</code>（3.6.0-SNAPSHOT），历史功能背景见 MAPREDUCE-5785；其他发行版应核对自己的实现。</p>
+</blockquote>
+<h2 id="1">1. 两个参数为什么需要一起看</h2>
+<p>Map 或 Reduce Task 运行在 YARN Container 中。Container 的内存资源请求与 JVM 的最大堆是两个不同层次：</p>
+<table>
+<thead>
+<tr>
+<th>参数</th>
+<th>表达的含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>mapreduce.map.memory.mb</code></td>
+<td>Map Task 请求的 Container 内存</td>
+</tr>
+<tr>
+<td><code>mapreduce.reduce.memory.mb</code></td>
+<td>Reduce Task 请求的 Container 内存</td>
+</tr>
+<tr>
+<td><code>mapreduce.map.java.opts</code></td>
+<td>Map Task JVM 启动参数，其中 <code>-Xmx</code> 指定最大堆</td>
+</tr>
+<tr>
+<td><code>mapreduce.reduce.java.opts</code></td>
+<td>Reduce Task JVM 启动参数，其中 <code>-Xmx</code> 指定最大堆</td>
+</tr>
+</tbody>
+</table>
+<p>例如 Container 配置为 4096 MB，而 <code>-Xmx</code> 为 2048 MB，不能简单说剩下的内存全部浪费：堆外内存、线程栈、JVM 自身和原生库也会使用内存。但这组配置是否合理，需要结合任务的堆内、堆外需求判断。</p>
+<p>反过来，堆上限接近甚至超过 Container 内存也可能有问题，因为 JVM 进程的内存并不只有 Java 堆。是否被终止还与集群的资源隔离和内存检查机制有关。</p>
+<h2 id="2">2. 自动推断解决什么问题</h2>
+<p><a href="https://issues.apache.org/jira/browse/MAPREDUCE-5785">MAPREDUCE-5785</a> 引入了两种方向的推断：已知 Container 内存时补出 <code>-Xmx</code>；已知最大堆时推导 Container 内存。该问题标注的修复版本为 <code>3.0.0-alpha1</code>，不能据此认为所有 Hadoop 2.x 都具备同样行为。</p>
+<p>在本次核对的源码中，比例参数为：</p>
+<pre><code class="language-text">mapreduce.job.heap.memory-mb.ratio = 0.8
+</code></pre>
+<p>令 <code>C</code> 为 Container 内存，<code>H</code> 为最大堆（均按代码使用的 MB 单位），<code>r</code> 为有效比例，则推导计算为：</p>
+<pre><code class="language-text">没有显式 -Xmx：H = ceil(C × r)
+需要从堆推导 Container：C = ceil(H ÷ r)
+</code></pre>
+<p>公式计算的是堆大小，不能把整个 <code>java.opts</code> 字符串放在等式右侧。<code>java.opts</code> 还可能包含 GC、系统属性等其他选项。</p>
+<h2 id="3">3. 从源码看分支条件</h2>
+<p>入口是 <code>JobConf.getTaskJavaOpts(TaskType)</code> 和 <code>JobConf.getMemoryRequired(TaskType)</code>。</p>
+<p><code>getTaskJavaOpts</code> 先取得配置的 JVM 参数。没有 <code>-Xmx</code> 时，根据 Container 内存和比例计算堆大小，然后追加一个 <code>-Xmx…m</code> 参数。已经显式设置的 <code>-Xmx</code> 不会被这段推断逻辑重算。</p>
+<p><code>getMemoryRequired</code> 解析 JVM 参数中的堆大小，再调用 <code>getMemoryRequiredHelper</code>。当前基线中的判断可概括为以下伪代码：</p>
+<pre><code class="language-text">memory = 读取 Task 内存配置，缺省取 -1
+if memory &lt;= 0:
+    if 能解析出正数堆大小:
+        memory = ceil(heapSize / heapRatio)
+    else:
+        memory = 对应 Task 类型的默认内存
+return memory
+</code></pre>
+<p>这里需要修正旧笔记：不能把“配置键没有出现”和“配置值为 -1”永远当成同一种实现。早期代码片段可能用 <code>get(key) == null</code> 判断；本次基线按读取值是否小于等于零处理。排查时应看运行版本的源码和最终生效配置。</p>
+<p>比例也应配置为合理的正数且不大于 1；不要依赖不同代码分支对异常比例的兜底行为。</p>
+<h2 id="4">4. 四组计算示例</h2>
+<p>以下使用 <code>r = 0.8</code>，仅演示源码中的推断，不是集群调度后的实测资源。</p>
+<table>
+<thead>
+<tr>
+<th>输入</th>
+<th>推断结果</th>
+<th>注意</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Container 4096 MB，没有 <code>-Xmx</code></td>
+<td><code>-Xmx3277m</code></td>
+<td><code>ceil(4096 × 0.8)</code></td>
+</tr>
+<tr>
+<td><code>-Xmx2048m</code>，Container 配置未生效为正数</td>
+<td>Container 2560 MB</td>
+<td><code>ceil(2048 / 0.8)</code></td>
+</tr>
+<tr>
+<td>两者都没有有效设置</td>
+<td>当前默认 Container 1024 MB，再推导堆</td>
+<td>不同发行版可调整默认配置</td>
+</tr>
+<tr>
+<td>Container 4096 MB，显式 <code>-Xmx2048m</code></td>
+<td>保留显式组合</td>
+<td>不代表这组组合经过合理性校验</td>
+</tr>
+</tbody>
+</table>
+<p>资源管理器还可能按调度配置对请求资源做归一化，因此不要把这里计算出来的请求值与最终分配值直接画等号。</p>
+<h2 id="5">5. 实际排查顺序</h2>
+<ol>
+<li>先区分报错来自 JVM 堆不足，还是 Container／进程内存超限。</li>
+<li>查看作业最终配置中的 Task 内存、JVM 参数及比例，避免只检查提交脚本。</li>
+<li>查看实际 Task 启动命令，确认最终 <code>-Xmx</code>，同时留意管理员配置的 JVM 参数。</li>
+<li>对照运行版本的 <code>JobConf</code>，确定走显式配置、反向推断还是默认值分支。</li>
+<li>再结合任务的堆外需求调整，不把“增大堆”当作所有内存问题的处理方式。</li>
+</ol>
+<p>本文进行了源码与算术核对，没有新增集群运行实验。</p>
+<h2 id="_1">参考源码</h2>
+<ul>
+<li><a href="https://github.com/apache/hadoop/blob/40433c51b48/hadoop-mapreduce-project/hadoop-mapreduce-client/hadoop-mapreduce-client-core/src/main/java/org/apache/hadoop/mapred/JobConf.java">JobConf.java：固定基线</a></li>
+<li><a href="https://github.com/apache/hadoop/blob/40433c51b48/hadoop-mapreduce-project/hadoop-mapreduce-client/hadoop-mapreduce-client-core/src/main/java/org/apache/hadoop/mapreduce/MRJobConfig.java">MRJobConfig.java：参数和默认值</a></li>
+</ul></article><aside class="article-end"><strong>来源与版本</strong><p><a href="https://blog.csdn.net/xiaoshazheng/article/details/136485899">CSDN 原文</a></p><p>本文为迁移校订版，保留原始发表日期；文字整理与技术核对由 AI 辅助完成。 内容按文中标注的版本和验证范围理解。</p><a href="/archive/">← 返回文章归档</a></aside></main><footer><span>© 2026 Hao的技术笔记 · 把问题追到源码里</span><span><a href="https://github.com/become-better1">GitHub ↗</a><a href="https://blog.csdn.net/xiaoshazheng">CSDN ↗</a><a href="/feed.xml">RSS</a></span></footer><script src="/assets/main.js" defer></script></body></html>

@@ -1,0 +1,15 @@
+{
+  "title": "Ceph deep-scrub 超期排查：多个 PG 为何等待同一 OSD",
+  "date": "2025-09-24",
+  "updated": "2026-12-04",
+  "category": "Ceph 日志与排障",
+  "tags": [
+    "Ceph",
+    "deep-scrub",
+    "故障排查"
+  ],
+  "summary": "从 103 个 PG 超期告警出发，利用 waiting_on_whom 聚焦 osd.39，整理已有证据、时间线和仍未确认的结论。",
+  "source_url": "https://blog.csdn.net/xiaoshazheng/article/details/152030655",
+  "source_label": "CSDN 原文",
+  "edition": "迁移校订版"
+}

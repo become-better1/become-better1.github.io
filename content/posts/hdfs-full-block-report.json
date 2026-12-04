@@ -1,0 +1,15 @@
+{
+  "title": "HDFS 全量块汇报：处理链、Storage 拆分与 Lease 限流",
+  "date": "2021-10-20",
+  "updated": "2026-12-04",
+  "category": "HDFS 源码分析",
+  "tags": [
+    "HDFS",
+    "块汇报",
+    "性能优化"
+  ],
+  "summary": "以 Hadoop 2.8.0 为基线，梳理全量块汇报处理路径，区分单次报告拆分与汇报节奏控制，并校正返回命令的语义。",
+  "source_url": "https://blog.csdn.net/xiaoshazheng/article/details/120873397",
+  "source_label": "CSDN 原文",
+  "edition": "迁移校订版"
+}

@@ -1,0 +1,15 @@
+{
+  "title": "Ceph PG Scrub：资源预约、分块校验与状态机推进",
+  "date": "2025-09-02",
+  "updated": "2026-12-04",
+  "category": "Ceph 源码分析",
+  "tags": [
+    "Ceph",
+    "Scrub",
+    "状态机"
+  ],
+  "summary": "沿原笔记中的固定源码提交，整理主端 Scrub 的正常主线，说明预约、等待副本结果与收尾各自的职责。",
+  "source_url": "https://blog.csdn.net/xiaoshazheng/article/details/151112883",
+  "source_label": "CSDN 原文",
+  "edition": "迁移校订版"
+}

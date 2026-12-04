@@ -1,0 +1,84 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ceph PG Scrub：资源预约、分块校验与状态机推进 · Hao的技术笔记</title><meta name="description" content="沿原笔记中的固定源码提交，整理主端 Scrub 的正常主线，说明预约、等待副本结果与收尾各自的职责。"><link rel="canonical" href="https://become-better1.github.io/posts/ceph-scrub-state-machine/"><meta property="og:title" content="Ceph PG Scrub：资源预约、分块校验与状态机推进"><meta property="og:description" content="沿原笔记中的固定源码提交，整理主端 Scrub 的正常主线，说明预约、等待副本结果与收尾各自的职责。"><meta property="og:type" content="article"><meta property="og:url" content="https://become-better1.github.io/posts/ceph-scrub-state-machine/"><meta name="theme-color" content="#f7f6f2"><link rel="icon" href="/assets/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/assets/style.css"><link rel="alternate" type="application/rss+xml" title="Hao的技术笔记" href="/feed.xml"></head><body><a class="skip" href="#main">跳到正文</a><header class="header"><a class="brand" href="/"><span class="monogram">H.</span><span>Hao的技术笔记</span></a><nav aria-label="主导航"><a href="/" >首页</a><a href="/archive/" aria-current="page">文章归档</a><a href="/projects/" >项目</a><a href="/about/" >关于</a></nav></header><main id="main"><div class="article-top"><a class="text-link" href="/archive/">← 文章归档</a><div class="post-meta"><time datetime="2025-09-02">2025-09-02</time><span>Ceph 源码分析</span><span>校订于 2026-12-04</span></div><h1>Ceph PG Scrub：资源预约、分块校验与状态机推进</h1><p class="article-summary">沿原笔记中的固定源码提交，整理主端 Scrub 的正常主线，说明预约、等待副本结果与收尾各自的职责。</p><div class="tags"><span>Ceph</span><span>Scrub</span><span>状态机</span></div></div><article class="prose"><div class="toc">
+<ul>
+<li><a href="#1">1. 从命令到状态机</a></li>
+<li><a href="#2">2. 正常主线的阅读导航</a></li>
+<li><a href="#3">3. 资源预约：先确认副本愿意参与</a></li>
+<li><a href="#4">4. 分块处理：等待条件要分开看</a></li>
+<li><a href="#5">5. 结果齐了，仍有后续收尾</a></li>
+<li><a href="#6">6. 版本和日志不能随意拼接</a></li>
+<li><a href="#_1">源码与系列文章</a></li>
+</ul>
+</div>
+<blockquote>
+<p>本文由 2025-09-02 的 CSDN《Ceph PG scrub 流程》整理，2026-12-04 校订。源码说明锚定原文提供的 Ceph 提交 <code>38057ce2c14ca9a6b81617399480510fb0eae951</code>，不把它直接等同于某个现场安装版本。本文讨论主 PG 正常 scrub 主线，省略部分取消、抢占和异常分支。</p>
+</blockquote>
+<h2 id="1">1. 从命令到状态机</h2>
+<p>原笔记沿着手工触发 scrub 的路径，追踪 mgr 发出的 <code>MOSDScrub2</code> 消息、OSD 处理入口及后续事件队列。这里首先要区分两层：命令被接收／入队，以及 scrub 真正开始并完成。</p>
+<p>命令入口能返回，不能单独证明已经拿到副本资源，更不能证明所有对象都已校验完成。排查时仍要向后观察 PG 状态、资源预约以及收集校验结果的过程。</p>
+<p>在源码阅读中，<code>PgScrubber</code> 承接具体动作，<code>ScrubMachine</code> 使用状态和事件组织推进。可以先读 <code>scrub_machine.h</code> 的状态声明，再回到 <code>scrub_machine.cc</code> 看事件处理，最后到 <code>pg_scrubber.cc</code> 跟踪实际动作。</p>
+<h2 id="2">2. 正常主线的阅读导航</h2>
+<pre><code class="language-text">PrimaryIdle
+  → ReservingReplicas
+  → ActiveScrubbing 内的分块处理
+      → PendingTimer / NewChunk
+      → WaitPushes → WaitLastUpdate
+      → BuildMap → WaitReplicas
+      → WaitDigestUpdate
+          ├─ 还有范围：进入下一块处理
+          └─ 本次完成：回到 PrimaryIdle
+</code></pre>
+<p>这张图按阅读需要压缩了中间事件，并非完整状态拓扑。发生抢占、区间变化或资源拒绝时，执行路径可以转向等待、重排或重置。</p>
+<h2 id="3">3. 资源预约：先确认副本愿意参与</h2>
+<p>原文重点跟踪了 <code>ReservingReplicas</code> 以及 <code>MOSDScrubReserve</code> 消息。主端发送预约请求，副本根据自身条件同意或拒绝；预约完成后，才继续执行路径。</p>
+<p>阅读消息处理函数时，建议分别列出四种语义：</p>
+<table>
+<thead>
+<tr>
+<th>消息</th>
+<th>要确认的事情</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>REQUEST</td>
+<td>哪个主端正在向哪个副本申请资源</td>
+</tr>
+<tr>
+<td>GRANT</td>
+<td>哪个副本同意了，是否已收齐</td>
+</tr>
+<tr>
+<td>REJECT</td>
+<td>哪个副本拒绝，后续怎样退出或重排</td>
+</tr>
+<tr>
+<td>RELEASE</td>
+<td>本轮占用的预约资源是否被释放</td>
+</tr>
+</tbody>
+</table>
+<p>不能看到一次 GRANT 就认为全部副本已经预约成功。对同一个 PG，也需要关联本轮的 epoch、nonce 等上下文，避免把不同轮次的消息接在一起解释。</p>
+<h2 id="4">4. 分块处理：等待条件要分开看</h2>
+<p>整理时修正了原清单中一处容易混淆的说明：<code>PendingTimer</code> 不应直接解释为“等待所有业务读写结束”。在指定提交中，它涉及 scrub 的休眠和重新排队；<code>WaitPushes</code>、<code>WaitLastUpdate</code> 等状态有各自的等待条件。</p>
+<p><code>NewChunk</code> 负责选取本轮处理范围，随后才进入构建本地校验信息和等待副本结果的过程。这里的 chunk 是 scrub 对象范围的批次，不能解释成一次检查多个 PG。</p>
+<p>阅读时最好在纸上记三列：当前状态、等待的事件、事件由哪个组件发送。这样可以避免只看到状态名，就把不同阶段的“等待”归为同一个问题。</p>
+<h2 id="5">5. 结果齐了，仍有后续收尾</h2>
+<p>原文还跟踪了副本 ScrubMap 返回、主端比较以及摘要更新。对排障而言，应分别确认：</p>
+<ul>
+<li>主端是否已经构建本地结果；</li>
+<li>所需副本结果是否都已返回；</li>
+<li>比较及摘要更新是否已完成；</li>
+<li>本轮资源与状态是否已清理。</li>
+</ul>
+<p>指定提交中的 <code>WaitReplicas</code> 不只是一个被动等待名字；它会在条件满足后驱动比较流程。<code>WaitDigestUpdate</code> 之后还可能处理下一块，所以“收到一批副本结果”也不等于整个 PG 已完成。</p>
+<h2 id="6">6. 版本和日志不能随意拼接</h2>
+<p>原文既包含源码，也包含对流程的文字归纳。迁移版将固定提交作为源码锚点，而将另一篇日志清单单独整理为 <a href="/posts/ceph-scrub-log-guide/">Scrub 日志定位</a>。日志现场未记录完整 Ceph 版本，状态命名和源码只能用于对照，不能据此声称二者完全一致。</p>
+<p>如果要在实际环境复现，应先保存 <code>ceph version</code>、PG 类型、相关配置和一次完整日志，再将每条日志映射到该版本源码。本文未新增 Ceph 集群实验。</p>
+<h2 id="_1">源码与系列文章</h2>
+<ul>
+<li><a href="https://github.com/ceph/ceph/blob/38057ce2c14ca9a6b81617399480510fb0eae951/src/osd/scrubber/scrub_machine.h">scrub_machine.h：状态声明</a></li>
+<li><a href="https://github.com/ceph/ceph/blob/38057ce2c14ca9a6b81617399480510fb0eae951/src/osd/scrubber/scrub_machine.cc">scrub_machine.cc：状态事件处理</a></li>
+<li><a href="https://github.com/ceph/ceph/blob/38057ce2c14ca9a6b81617399480510fb0eae951/src/osd/scrubber/pg_scrubber.cc">pg_scrubber.cc：具体动作</a></li>
+<li><a href="/posts/ceph-scrub-log-guide/">一次正常 Scrub 的日志定位</a></li>
+<li><a href="/posts/ceph-deep-scrub-waiting/">多个 PG 等待同一 OSD 的排查记录</a></li>
+</ul></article><aside class="article-end"><strong>来源与版本</strong><p><a href="https://blog.csdn.net/xiaoshazheng/article/details/151112883">CSDN 原文</a></p><p>本文为迁移校订版，保留原始发表日期；文字整理与技术核对由 AI 辅助完成。 内容按文中标注的版本和验证范围理解。</p><a href="/archive/">← 返回文章归档</a></aside></main><footer><span>© 2026 Hao的技术笔记 · 把问题追到源码里</span><span><a href="https://github.com/become-better1">GitHub ↗</a><a href="https://blog.csdn.net/xiaoshazheng">CSDN ↗</a><a href="/feed.xml">RSS</a></span></footer><script src="/assets/main.js" defer></script></body></html>
