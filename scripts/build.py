@@ -49,8 +49,8 @@ panels = ''.join(category_panel(name, entries) for name, entries in categories.i
 latest = ''.join(card(p) for p in posts[:5])
 home = f'''
 <section class="hero home-intro">
-  <h1>你好，我是 <span>Hao。</span></h1>
-  <p class="hero-desc">这里记录我的技术实践、读书笔记和个人思考。</p>
+  <h1>把问题追到<span>源码里。</span></h1>
+  <p class="hero-desc">我是 Hao，关注 Hadoop、YARN、HDFS 与 Ceph，也关注 AI 如何改变软件开发。<br>从源码调用链到故障现场，我记录问题、设计取舍与验证过程，也思考 AI 时代程序员的角色与价值。</p>
 </section>
 <section id="articles" class="section latest">
   <div class="section-heading">
@@ -66,7 +66,7 @@ home = f'''
 </section>
 <a class="button" href="/archive/">查看全部文章 ↗</a>
 '''
-write('index.html', layout('首页', home, desc='Hao 的技术实践、读书笔记和个人思考。'))
+write('index.html', layout('首页', home, desc='Hao 的 Hadoop、YARN、HDFS 与 Ceph 源码阅读、故障排查记录，以及对 AI 与软件工程的思考。'))
 write('archive/index.html',layout('文章归档',f'''<section class="page-intro"><div class="eyebrow">ARCHIVE</div><h1>文章归档<span class="count">{len(posts):02d}</span></h1><p>围绕具体问题展开，留下可追溯的分析过程。</p></section><section class="section"><label class="search-label" for="search">按标题、关键词或标签查找</label><input id="search" class="search" type="search" placeholder="搜索文章，例如 YARN、状态机…" autocomplete="off"><p id="search-status" class="search-status" role="status">共 {len(posts)} 篇文章</p>{cards}<p id="empty" hidden>没有找到匹配文章，换个关键词试试。</p></section>''','archive',path='/archive/'))
 write('projects/index.html',layout('项目实践','''<section class="page-intro"><div class="eyebrow">SELECTED WORK</div><h1>从理解，到实现。</h1><p>记录具体改动、设计选择和验证范围。</p></section><section class="section"><article class="project"><div class="post-meta"><span>01 / HADOOP YARN</span><span>本地补丁 · 故障注入验证</span></div><h2>终态持久化失败恢复</h2><p>为非 HA ResourceManager 增加人工恢复命令，记录失败的终态保存操作，在原 StateStore 队列中重试，成功后复用原状态机回调，保留正常完成、失败与 Kill 的语义。</p><dl><div><dt>实现范围</dt><dd>CLI / RPC / 权限校验 / StateStore / 状态机</dd></div><div><dt>验证边界</dt><dd>内存 StateStore 故障注入；真实 ZooKeeper 集群验证尚未完成</dd></div><div><dt>代码状态</dt><dd>本地补丁，尚未提交上游；公开补丁链接待补充</dd></div></dl><a class="text-link" href="/posts/yarn-retry-state-store/">阅读设计与实现 ↗</a></article><article class="project"><div class="post-meta"><span>02 / WEB EXPERIMENT</span><span>交互作品</span></div><h2>FlowerGame</h2><p>保留在站点中的交互小作品。</p><a class="text-link" href="/FlowerGame/">打开作品 ↗</a></article></section>''','projects',path='/projects/'))
 write('about/index.html',layout('关于','''<section class="page-intro"><div class="eyebrow">ABOUT</div><h1>你好，我是 Hao。</h1><p>关注大数据基础设施、分布式系统与源码实践。</p></section><section class="section prose about"><h2>这里写什么</h2><p>这个博客用来整理 Hadoop、YARN、HDFS 和 Ceph 相关的技术记录：问题如何出现，调用链如何推进，方案为什么这样选择，以及验证覆盖了什么。</p><h2>如何阅读</h2><p>从文章归档查找具体主题，也可以从项目页了解一次改动的整体思路。涉及自定义补丁的文章会注明适用条件，不将原型验证描述为生产结论。</p><h2>找到我</h2><div class="contact-links"><a href="https://github.com/become-better1">GitHub · become-better1 ↗</a><a href="https://blog.csdn.net/xiaoshazheng">CSDN · become__better ↗</a></div></section>''','about',path='/about/'))
